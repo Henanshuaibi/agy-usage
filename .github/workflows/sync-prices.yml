@@ -1,0 +1,31 @@
+name: Sync API Prices
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Sync model prices from LiteLLM
+        run: python3 scripts/sync_prices.py
+      - name: Commit and push if changed
+        run: |
+          if git diff --quiet prices.json; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add prices.json
+          git commit -m "chore: auto-sync model prices ($(date -u +%Y-%m-%d))"
+          git push

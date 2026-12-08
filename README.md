@@ -75,13 +75,16 @@ cd agy-usage
 
 ---
 
-## 如果 Antigravity 以后更新了怎么办？
+## 全自动更新机制（无需手动维护）
 
-本工具针对后续版本升级做了三层兼容，正常情况下**无需改代码**：
+本工具采用「**云端每日同步 + 本地无感后台自更新**」架构，日常直接点桌面小组件或运行 `agy-usage` 即可：
 
-1. **自动识别未知新模型**：未收录的新模型名（例如新元素代号、新版本号及后缀）会自动剥离思考档位并归入对应配额池（`Gemini 系列` 或 `Claude / GPT 系列`），同时美化名称展示；暂未定价的新模型会安全显示 `--` 而不会报错。
-2. **外置可覆盖价目表 `prices.json`**：价格与代码解耦，按 `内置保底 -> 仓库 prices.json -> ~/.config/agy-usage/prices.json -> $AGY_USAGE_PRICES` 顺序合并覆盖。随时可运行 `agy-usage --update-prices` 在线同步，也可手动编辑本地 `~/.config/agy-usage/prices.json` 添加新模型单价。
-3. **一键自更新**：若日志格式或接口有较大变化，运行 `agy-usage --self-update` 即可自动 `git pull` 或拉取最新版脚本。
+1. **云端每日自动同步价目表**：GitHub Actions（[sync-prices.yml](.github/workflows/sync-prices.yml)）每天定时从社区开源价目库 `BerriAI/litellm` 拉取最新 Gemini / Claude / GPT 官方单价，自动更新仓库中的 `prices.json`。
+2. **本地 24h 无感后台自更新**：每隔 24 小时打开 `agy-usage` 或 Termux:Widget 时，程序会在后台静默拉取最新 `prices.json` 与脚本更新，**零卡顿、不弹窗、断网不报错**，下次打开立即生效。
+3. **自动识别未知新模型**：未收录的新模型名（例如新元素代号、新版本号及后缀）会自动剥离思考档位并归入对应配额池（`Gemini 系列` 或 `Claude / GPT 系列`），同时美化名称展示；暂未定价的新模型会安全显示 `--` 而不会报错。
+4. **本地自定义与关闭自动更新**：
+   - 如需手动添加或覆盖某个模型单价，请编辑 `~/.config/agy-usage/custom_prices.json`（该文件优先级高于自动同步，不会被覆盖）。
+   - 如需关闭自动更新，可设置环境变量 `AGY_NO_AUTO_UPDATE=1` 或传 `--no-auto-update`。
 
 ---
 
