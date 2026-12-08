@@ -1,0 +1,13 @@
+{
+  "_updated": "2026-12-08",
+  "_unit": "USD per 1M tokens: [input, cache_read, output]",
+  "models": {
+    "gemini-4-neon": [3.0, 0.15, 15.0],
+    "gemini-4-carbon": [4.0, 0.2, 20.0],
+    "gemini-4-argon": [4.0, 0.2, 20.0],
+    "gemini-4-hydrogen": [1.5, 0.075, 7.5],
+    "gemini-pro-orchestrator": [3.0, 0.15, 15.0],
+    "claude-opus-5-5": [4.0, 0.2, 20.0],
+    "claude-sonnet-5-5": [2.0, 0.1, 10.0]
+  }
+}

@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""agy-usage: Clean, quota-grouped Antigravity per-model usage viewer for Termux & Linux."""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+import unicodedata
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+CST = timezone(timedelta(hours=8))
+AGY_DATA_DIR = os.path.expanduser(os.environ.get("AGY_DATA_DIR", "~/.gemini/antigravity-cli"))
+TRANSCRIPT_GLOB = os.path.join(
+    AGY_DATA_DIR, "brain", "*", ".system_generated", "logs", "transcript.jsonl"
+)
+REPO_RAW_BASE = "https://raw.githubusercontent.com/Henanshuaibi/agy-usage/main"
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+USER_PRICES_PATH = os.path.expanduser("~/.config/agy-usage/prices.json")
+
+MODEL_CHANGE_RE = re.compile(r"changed setting `Model Selection` from .+? to (.+?)\.(?:\s|$)")
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+POOL_ORDER = ("gemini", "3p", "system")
+POOL_TITLES = {
+    "gemini": "Gemini 系列",
+    "3p": "Claude / GPT 系列",
+    "system": "系统任务",
+}
+
+# Offline fallback API list prices (USD per 1M tokens): [input, cache_read, output]
+DEFAULT_PRICES = {
+    "gemini-4-neon": (3.00, 0.15, 15.00),
+    "gemini-4-carbon": (4.00, 0.20, 20.00),
+    "gemini-4-argon": (4.00, 0.20, 20.00),
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-pro-orchestrator": (3.00, 0.15, 15.00),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
+}
+
+# Friendly labels for known families
+KNOWN_FAMILY_LABELS = {
+    "gemini-4-neon": "Neon (霓虹)",
+    "gemini-4-carbon": "Carbon (碳)",
+    "gemini-4-hydrogen": "Hydrogen (氢)",
+    "gemini-4-argon": "Argon (氩)",
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+}
+
+# Ordered longest-first so compound suffixes like tiered-high match before high
+TIER_SUFFIXES = (
+    ("tiered-high", "Tiered-High"),
+    ("xhigh", "XHigh"),
+    ("minimal", "Minimal"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("low", "Low"),
+    ("max", "Max"),
+    ("fast", "Fast"),
+    ("thinking", "Thinking"),
+)
+
+THIRD_PARTY_PREFIXES = ("claude", "gpt", "o1", "o3", "o4", "openai", "anthropic")
+
+
+def c(text, code):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def disp_width(s):
+    w = 0
+    for ch in s:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def pad_right(s, width):
+    pad = max(0, width - disp_width(s))
+    return s + " " * pad
+
+
+def fmt_num(n):
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 10_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 100_000:
+        return f"{n / 1_000:.0f}K"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def progress_bar(frac, width=10):
+    frac = max(0.0, min(1.0, frac))
+    filled = round(frac * width)
+    bar = "█" * filled + "░" * (width - filled)
+    code = "31" if frac <= 0.2 else ("33" if frac <= 0.5 else "32")
+    return c(f"[{bar}]", code)
+
+
+def parse_iso(ts):
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def fmt_reset(reset_iso, now_utc):
+    dt = parse_iso(reset_iso)
+    if not dt or dt.year < 2000:
+        return "已满"
+    secs = int((dt - now_utc).total_seconds())
+    if secs <= 0:
+        return "即将重置"
+    return dt.astimezone(CST).strftime("%m-%d %H:%M 重置")
+
+
+def normalize_display_model(label):
+    m = re.match(r"(.+?)\s*\(([^)]+)\)$", label.strip())
+    if m:
+        base = re.sub(r"[^a-z0-9]+", "-", m.group(1).lower()).strip("-")
+        effort = re.sub(r"[^a-z0-9]+", "-", m.group(2).lower()).strip("-")
+        return f"{base}-{effort}"
+    return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+
+
+def format_unknown_family(base_key):
+    """Turn e.g. 'gemini-4-helium' -> 'Gemini 4 Helium', 'claude-sonnet-6-0' -> 'Claude Sonnet 6.0'."""
+    parts = [p for p in base_key.split("-") if p]
+    out = []
+    i = 0
+    while i < len(parts):
+        tok = parts[i]
+        if tok.isdigit() and i + 1 < len(parts) and parts[i + 1].isdigit():
+            out.append(f"{tok}.{parts[i + 1]}")
+            i += 2
+            continue
+        if tok == "gpt":
+            out.append("GPT")
+        else:
+            out.append(tok.capitalize())
+        i += 1
+    return " ".join(out) or base_key
+
+
+def classify_model(raw_model, step_type=""):
+    """Return (pool, family_label, tier_label, base_key)."""
+    if not raw_model:
+        if step_type == "CHECKPOINT":
+            return "system", "上下文压缩", "压缩总结", ""
+        return "system", "未记录模型", "默认", ""
+
+    m = raw_model.lower().strip()
+
+    # Orchestrator planner variants
+    if "orchestrator" in m:
+        if "neon" in m:
+            return "gemini", "Orchestrator", "Neon", "gemini-pro-orchestrator"
+        if "argon" in m:
+            return "gemini", "Orchestrator", "Argon", "gemini-pro-orchestrator"
+        return "gemini", "Orchestrator", "Carbon", "gemini-pro-orchestrator"
+
+    # Extract trailing effort/tier suffix if present
+    base_key = m
+    tier = "默认"
+    for suffix, label in TIER_SUFFIXES:
+        tag = "-" + suffix
+        if m.endswith(tag) and len(m) > len(tag):
+            base_key = m[: -len(tag)]
+            tier = label
+            break
+
+    pool = "3p" if m.startswith(THIRD_PARTY_PREFIXES) else "gemini"
+    family = KNOWN_FAMILY_LABELS.get(base_key) or format_unknown_family(base_key)
+    return pool, family, tier, base_key
+
+
+def load_price_table():
+    """Merge DEFAULT_PRICES <- repo prices.json <- user prices.json <- $AGY_USAGE_PRICES."""
+    table = dict(DEFAULT_PRICES)
+    candidates = [
+        os.path.join(SCRIPT_DIR, "prices.json"),
+        USER_PRICES_PATH,
+    ]
+    env_path = os.environ.get("AGY_USAGE_PRICES")
+    if env_path:
+        candidates.append(os.path.expanduser(env_path))
+
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            models = data.get("models", data) if isinstance(data, dict) else {}
+            if not isinstance(models, dict):
+                continue
+            for k, v in models.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 3:
+                    table[str(k).lower()] = (float(v[0]), float(v[1]), float(v[2]))
+        except Exception:
+            continue
+    return table
+
+
+def lookup_rates(price_table, raw_model, base_key, family):
+    if not raw_model and not base_key:
+        return None
+    for key in (raw_model.lower() if raw_model else "", base_key, family.lower() if family else ""):
+        if key and key in price_table:
+            return price_table[key]
+    # Longest prefix fallback
+    target = (base_key or raw_model or "").lower()
+    best_key = ""
+    for k in price_table:
+        if target.startswith(k) and len(k) > len(best_key):
+            best_key = k
+    return price_table[best_key] if best_key else None
+
+
+def calc_cost_usd(price_table, raw_model, base_key, family, in_tok, cache_tok, out_tok, thinking_tok=0, cache_write_tok=0):
+    rates = lookup_rates(price_table, raw_model, base_key, family)
+    if not rates:
+        return None
+    r_in, r_cache, r_out = rates
+    billable_out = out_tok + thinking_tok
+    cache_write_cost = cache_write_tok * (r_in * 1.25)
+    return (in_tok * r_in + cache_tok * r_cache + billable_out * r_out + cache_write_cost) / 1_000_000.0
+
+
+def fmt_usd(val):
+    if val is None:
+        return "    --"
+    if val >= 100:
+        return f"${val:6.1f}"
+    return f"${val:6.2f}"
+
+
+def fetch_remote_json(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": "agy-usage/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
+def cmd_update_prices():
+    url = f"{REPO_RAW_BASE}/prices.json"
+    try:
+        raw = fetch_remote_json(url)
+        data = json.loads(raw)
+        models = data.get("models")
+        if not isinstance(models, dict) or not models:
+            print(c("更新失败: 远端 prices.json 格式无效", "31"))
+            return 1
+        os.makedirs(os.path.dirname(USER_PRICES_PATH), exist_ok=True)
+        with open(USER_PRICES_PATH, "w", encoding="utf-8") as f:
+            f.write(raw if raw.endswith("\n") else raw + "\n")
+        updated = data.get("_updated", "未知日期")
+        print(c(f"已更新价目表 ({len(models)} 个模型, 版本 {updated}) -> {USER_PRICES_PATH}", "32"))
+        return 0
+    except Exception as e:
+        print(c(f"拉取价目表失败: {e}", "31"))
+        return 1
+
+
+def cmd_self_update():
+    git_dir = os.path.join(SCRIPT_DIR, ".git")
+    if os.path.isdir(git_dir) and shutil.which("git"):
+        res = subprocess.run(["git", "-C", SCRIPT_DIR, "pull", "--ff-only"], capture_output=True, text=True)
+        if res.returncode == 0:
+            print(c((res.stdout or "已是最新版本").strip(), "32"))
+            return cmd_update_prices()
+        print(c(f"git pull 失败: {(res.stderr or res.stdout).strip()}", "31"))
+        return 1
+
+    target_path = os.path.realpath(__file__)
+    url = f"{REPO_RAW_BASE}/agy-usage"
+    try:
+        raw = fetch_remote_json(url)
+        if not raw.startswith("#!/usr/bin/env python3"):
+            print(c("更新失败: 下载的脚本头部校验不通过", "31"))
+            return 1
+        fd, tmp_path = tempfile.mkstemp(prefix=".agy-usage-", dir=os.path.dirname(target_path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(raw)
+            os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, target_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        print(c(f"已更新主程序 -> {target_path}", "32"))
+        return cmd_update_prices()
+    except Exception as e:
+        print(c(f"自更新失败: {e}", "31"))
+        return 1
+
+
+def fetch_quota():
+    agy_bin = shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
+    if not os.path.exists(agy_bin):
+        return None, "未找到 agy"
+    try:
+        res = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode != 0:
+            return None, (res.stderr or res.stdout).strip()[:80]
+        idx = res.stdout.find("{")
+        if idx < 0:
+            return None, "返回格式异常"
+        data = json.loads(res.stdout[idx:])
+        return data.get("command", {}).get("data"), None
+    except Exception as e:
+        return None, str(e)
+
+
+def load_records():
+    files = sorted(glob.glob(TRANSCRIPT_GLOB))
+    records = []
+    for fp in files:
+        parts = fp.split(os.sep)
+        try:
+            conv_id = parts[parts.index("brain") + 1]
+        except (ValueError, IndexError):
+            conv_id = fp
+        inferred = ""
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    content = obj.get("content")
+                    if isinstance(content, str) and "Model Selection" in content:
+                        found = MODEL_CHANGE_RE.findall(content)
+                        if found:
+                            inferred = normalize_display_model(found[-1])
+                    if "model" not in obj and "input_tokens" not in obj and "output_tokens" not in obj:
+                        continue
+                    step_type = obj.get("type") or ""
+                    raw_model = obj.get("model") or ("" if step_type == "CHECKPOINT" else inferred)
+                    pool, family, tier, base_key = classify_model(raw_model, step_type)
+                    records.append(
+                        {
+                            "conv": conv_id,
+                            "raw_model": raw_model,
+                            "base_key": base_key,
+                            "pool": pool,
+                            "family": family,
+                            "tier": tier,
+                            "ts": parse_iso(obj.get("created_at")),
+                            "in": int(obj.get("input_tokens") or 0),
+                            "cache": int(obj.get("cache_read_tokens") or 0),
+                            "out": int(obj.get("output_tokens") or 0),
+                            "thinking": int(obj.get("thinking_tokens") or 0),
+                            "cache_write": int(
+                                obj.get("cache_write_tokens") or obj.get("cache_creation_input_tokens") or 0
+                            ),
+                        }
+                    )
+        except OSError:
+            continue
+    return files, records
+
+
+def parse_quota_info(quota_data, now_utc):
+    buckets_by_pool = {"gemini": [], "3p": []}
+    windows = {
+        "gemini_week": now_utc - timedelta(days=7),
+        "gemini_5h": now_utc - timedelta(hours=5),
+        "3p_week": now_utc - timedelta(days=7),
+        "3p_5h": now_utc - timedelta(hours=5),
+    }
+    if not quota_data:
+        return buckets_by_pool, windows
+    for g in quota_data.get("groups", []):
+        pool = "gemini" if "Gemini" in g.get("name", "") else "3p"
+        for b in g.get("buckets", []):
+            buckets_by_pool[pool].append(b)
+            dt = parse_iso(b.get("reset_time"))
+            if not dt or dt.year < 2000:
+                continue
+            bid = b.get("id", "")
+            if bid == "gemini-weekly":
+                windows["gemini_week"] = dt - timedelta(days=7)
+            elif bid == "gemini-5h":
+                windows["gemini_5h"] = dt - timedelta(hours=5)
+            elif bid == "3p-weekly":
+                windows["3p_week"] = dt - timedelta(days=7)
+            elif bid == "3p-5h":
+                windows["3p_5h"] = dt - timedelta(hours=5)
+    return buckets_by_pool, windows
+
+
+def filter_records(records, window, windows, now_utc):
+    if window == "all":
+        return records
+    if window == "today":
+        start = datetime.now(CST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        return [r for r in records if r["ts"] and r["ts"] >= start]
+    if window == "7d":
+        start = now_utc - timedelta(days=7)
+        return [r for r in records if r["ts"] and r["ts"] >= start]
+    if window == "5h":
+        return [
+            r for r in records
+            if r["ts"] and r["ts"] >= (windows["3p_5h"] if r["pool"] == "3p" else windows["gemini_5h"])
+        ]
+    if window == "quota":
+        return [
+            r for r in records
+            if r["ts"] and r["ts"] >= (windows["3p_week"] if r["pool"] == "3p" else windows["gemini_week"])
+        ]
+    return records
+
+
+def group_stats(records, price_table):
+    pools = {}
+    for pool in POOL_ORDER:
+        pools[pool] = {"total": 0, "calls": 0, "cost": 0.0, "has_cost": False, "families": {}}
+    for r in records:
+        p = pools[r["pool"]]
+        tot = r["in"] + r["cache"] + r["out"] + r["thinking"] + r["cache_write"]
+        cost = calc_cost_usd(
+            price_table,
+            r["raw_model"],
+            r["base_key"],
+            r["family"],
+            r["in"],
+            r["cache"],
+            r["out"],
+            r["thinking"],
+            r["cache_write"],
+        )
+        p["total"] += tot
+        p["calls"] += 1
+        if cost is not None:
+            p["cost"] += cost
+            p["has_cost"] = True
+        fam = p["families"].setdefault(
+            r["family"],
+            {
+                "calls": 0,
+                "in": 0,
+                "cache": 0,
+                "out": 0,
+                "total": 0,
+                "cost": 0.0,
+                "has_cost": False,
+                "tiers": defaultdict(lambda: [0, 0, 0, 0, 0.0]),
+            },
+        )
+        fam["calls"] += 1
+        fam["in"] += r["in"]
+        fam["cache"] += r["cache"]
+        fam["out"] += r["out"] + r["thinking"]
+        fam["total"] += tot
+        if cost is not None:
+            fam["cost"] += cost
+            fam["has_cost"] = True
+        t = fam["tiers"][r["tier"]]
+        t[0] += 1
+        t[1] += r["in"]
+        t[2] += r["cache"]
+        t[3] += r["out"] + r["thinking"]
+        t[4] += cost or 0.0
+    return pools
+
+
+def render_dashboard(window, detail, no_quota, quota_data, quota_err, records, price_table, now_utc):
+    win_labels = {
+        "all": "全部历史",
+        "quota": "本配额周",
+        "7d": "近 7 天",
+        "today": "今日",
+        "5h": "近 5 小时",
+    }
+    buckets_by_pool, windows = parse_quota_info(quota_data, now_utc)
+    filtered = filter_records(records, window, windows, now_utc)
+    pools = group_stats(filtered, price_table)
+    convs = len({r["conv"] for r in filtered})
+    grand_tot = sum(p["total"] for p in pools.values())
+    grand_calls = sum(p["calls"] for p in pools.values())
+    grand_cost = sum(p["cost"] for p in pools.values() if p["has_cost"])
+    has_unpriced = False
+
+    title = f"Antigravity 用量 · {win_labels[window]}"
+    print(c(f"══ {title} ══", "1;36"))
+    print(
+        c(f"共 {convs} 会话 · {grand_calls} 次 · {fmt_num(grand_tot)} · 折合 API ", "90")
+        + c(f"${grand_cost:.2f}", "1;33")
+    )
+
+    if not no_quota and quota_err:
+        print(c(f"配额拉取失败: {quota_err}", "31"))
+
+    for pool in POOL_ORDER:
+        pdata = pools[pool]
+        qbuckets = buckets_by_pool.get(pool, [])
+        if pool == "system" and pdata["calls"] == 0:
+            continue
+
+        print()
+        pool_cost_str = f"  折合 ${pdata['cost']:.2f}" if (pool != "system" and pdata["has_cost"]) else ""
+        print(c(f"【{POOL_TITLES[pool]}】", "1;35" if pool != "system" else "1;90") + c(pool_cost_str, "33"))
+
+        if not no_quota and qbuckets:
+            for b in qbuckets:
+                wname = "周配额" if b.get("window") == "weekly" else "5h限额"
+                frac = float(b.get("remaining_fraction", 0.0))
+                pct = f"{frac * 100:5.1f}%"
+                rst = fmt_reset(b.get("reset_time"), now_utc)
+                print(f"  {wname} {progress_bar(frac)} {c(pct, '1')}  {c(rst, '90')}")
+
+        if pdata["calls"] == 0:
+            print(c("  该时段无调用记录", "90"))
+            continue
+
+        fams = sorted(
+            pdata["families"].items(),
+            key=lambda kv: (-(kv[1]["cost"] if kv[1]["has_cost"] else 0.0), -kv[1]["total"]),
+        )
+        for fam_name, st in fams:
+            if pool != "system" and not st["has_cost"]:
+                has_unpriced = True
+            if pool != "system" and pdata["cost"] > 0 and st["has_cost"]:
+                share = f"  ({st['cost'] / pdata['cost'] * 100:4.1f}%)"
+            else:
+                share = ""
+            left = pad_right(fam_name, 16)
+            calls_s = f"{st['calls']:>4d}次"
+            tot_s = f"{fmt_num(st['total']):>7s}"
+            cost_s = fmt_usd(st["cost"] if st["has_cost"] else None)
+            print(f"  {c(left, '1;37')} {c(calls_s, '36')} {c(tot_s, '1;32')} {c(cost_s, '1;33')}")
+            print(c(f"    输入 {fmt_num(st['in'])}  缓存 {fmt_num(st['cache'])}  输出 {fmt_num(st['out'])}{share}", "90"))
+
+            if detail and pool != "system":
+                tiers = sorted(
+                    st["tiers"].items(),
+                    key=lambda kv: (-kv[1][4], -(kv[1][1] + kv[1][2] + kv[1][3])),
+                )
+                for idx, (tname, (tc, ti, tca, to, tcost)) in enumerate(tiers):
+                    branch = "└─" if idx == len(tiers) - 1 else "├─"
+                    t_tot = ti + tca + to
+                    t_left = pad_right(tname, 12)
+                    t_cost = fmt_usd(tcost if st["has_cost"] else None)
+                    print(
+                        c(f"    {branch} {t_left} {tc:>4d}次 {fmt_num(t_tot):>7s} ", "37")
+                        + c(t_cost, "33")
+                    )
+
+    if has_unpriced:
+        print(
+            c(
+                "\n注: 含未定价模型，可运行 agy-usage --update-prices 或编辑 ~/.config/agy-usage/prices.json",
+                "90",
+            )
+        )
+
+
+def read_key():
+    if not sys.stdin.isatty():
+        return "0"
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        return sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agy-usage", description="按配额池清晰查看 Antigravity 各模型用量与 API 折合价格")
+    p.add_argument(
+        "-w",
+        "--window",
+        choices=["all", "quota", "7d", "today", "5h"],
+        default="all",
+        help="时间范围: all(默认), quota(本配额周), 7d(近7天), today(今日), 5h(近5小时)",
+    )
+    p.add_argument("-d", "--detail", action="store_true", help="展开各模型下的具体档位")
+    p.add_argument("-i", "--interactive", action="store_true", help="Termux:Widget 交互视图")
+    p.add_argument("--fast", "--no-quota", dest="no_quota", action="store_true", help="不联网查配额，秒看本地记录")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.add_argument("--update-prices", action="store_true", help="从 GitHub 同步最新 API 价目表到 ~/.config/agy-usage/prices.json")
+    p.add_argument("--self-update", action="store_true", help="更新 agy-usage 脚本与价目表到最新版本")
+    args = p.parse_args()
+
+    if args.self_update:
+        sys.exit(cmd_self_update())
+    if args.update_prices:
+        sys.exit(cmd_update_prices())
+
+    price_table = load_price_table()
+
+    if args.interactive:
+        win = args.window
+        detail = args.detail
+        quota_data, quota_err = None, None
+        need_quota = not args.no_quota
+        while True:
+            now_utc = datetime.now(timezone.utc)
+            if need_quota:
+                sys.stdout.write("\033[2J\033[H" + c("正在刷新实时配额与各模型用量...\n", "36"))
+                sys.stdout.flush()
+                quota_data, quota_err = fetch_quota()
+                need_quota = False
+            _, records = load_records()
+            sys.stdout.write("\033[2J\033[H")
+            render_dashboard(win, detail, args.no_quota, quota_data, quota_err, records, price_table, now_utc)
+
+            def item(num, label, active=False):
+                txt = f"{num} {label}"
+                return c(txt, "1;36") if active else c(txt, "37")
+
+            print(c("\n────────────────────────────────────────", "90"))
+            print(
+                f"{item(1, '全部历史', win == 'all')}   "
+                f"{item(2, '本配额周', win == 'quota')}   "
+                f"{item(3, '近7天', win == '7d')}   "
+                f"{item(4, '今日', win == 'today')}"
+            )
+            print(
+                f"{item(5, '收起档位' if detail else '展开档位', detail)}   "
+                f"{item(6, '刷新配额', False)}   "
+                f"{item(0, '退出', False)}"
+            )
+            sys.stdout.flush()
+            ch = read_key()
+            if ch in ("0", "\r", "\n", "\x03", "\x04"):
+                break
+            elif ch == "1":
+                win = "all"
+            elif ch == "2":
+                win = "quota"
+            elif ch == "3":
+                win = "7d"
+            elif ch == "4":
+                win = "today"
+            elif ch == "5":
+                detail = not detail
+            elif ch == "6":
+                need_quota = not args.no_quota
+        return
+
+    now_utc = datetime.now(timezone.utc)
+    quota_data, quota_err = (None, None) if args.no_quota else fetch_quota()
+    _, records = load_records()
+
+    if args.json:
+        _, windows = parse_quota_info(quota_data, now_utc)
+        filtered = filter_records(records, args.window, windows, now_utc)
+        pools = group_stats(filtered, price_table)
+        for pdata in pools.values():
+            pdata["cost_usd"] = round(pdata["cost"], 4) if pdata["has_cost"] else None
+            for fam in pdata["families"].values():
+                fam["cost_usd"] = round(fam["cost"], 4) if fam["has_cost"] else None
+                fam["tiers"] = {
+                    k: {
+                        "calls": v[0],
+                        "in": v[1],
+                        "cache": v[2],
+                        "out": v[3],
+                        "total": v[1] + v[2] + v[3],
+                        "cost_usd": round(v[4], 4) if fam["has_cost"] else None,
+                    }
+                    for k, v in fam["tiers"].items()
+                }
+        grand_cost = round(sum(p["cost"] for p in pools.values() if p["has_cost"]), 4)
+        print(json.dumps({"window": args.window, "total_cost_usd": grand_cost, "pools": pools, "quota": quota_data}, ensure_ascii=False, indent=2))
+        return
+
+    render_dashboard(args.window, args.detail, args.no_quota, quota_data, quota_err, records, price_table, now_utc)
+
+
+if __name__ == "__main__":
+    main()
