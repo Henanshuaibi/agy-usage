@@ -1,5 +1,5 @@
 {
-  "_updated": "2026-12-08",
+  "_updated": "2026-12-09",
   "_source": "BerriAI/litellm",
   "_unit": "USD per 1M tokens: [input, cache_read, output]",
   "models": {
@@ -249,6 +249,11 @@
       1.05
     ],
     "gemini-nano-banana-2-1": [
+      1.5,
+      0.15,
+      7.5
+    ],
+    "gemini-nano-banana-3": [
       1.5,
       0.15,
       7.5
