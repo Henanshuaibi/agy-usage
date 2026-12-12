@@ -1,5 +1,5 @@
 {
-  "_updated": "2026-12-09",
+  "_updated": "2026-12-12",
   "_source": "BerriAI/litellm",
   "_unit": "USD per 1M tokens: [input, cache_read, output]",
   "models": {
@@ -657,6 +657,11 @@
       2.0,
       0.1,
       10.0
+    ],
+    "gpt-6-3-astra": [
+      8.0,
+      0.4,
+      40.0
     ],
     "gpt-6-astra": [
       10.0,
