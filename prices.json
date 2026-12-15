@@ -1,5 +1,5 @@
 {
-  "_updated": "2026-12-12",
+  "_updated": "2026-12-15",
   "_source": "BerriAI/litellm",
   "_unit": "USD per 1M tokens: [input, cache_read, output]",
   "models": {
@@ -633,6 +633,11 @@
       0.05,
       5.0
     ],
+    "gpt-6-1-terra-healthcare": [
+      1.0,
+      0.05,
+      5.0
+    ],
     "gpt-6-2-astra": [
       8.0,
       0.4,
@@ -663,6 +668,11 @@
       0.4,
       40.0
     ],
+    "gpt-6-3-astra-healthcare": [
+      8.0,
+      0.4,
+      40.0
+    ],
     "gpt-6-astra": [
       10.0,
       1.0,
@@ -684,6 +694,11 @@
       100.0
     ],
     "gpt-6-luna": [
+      0.1,
+      0.01,
+      0.5
+    ],
+    "gpt-6-luna-healthcare": [
       0.1,
       0.01,
       0.5
